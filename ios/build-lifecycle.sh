@@ -164,10 +164,15 @@ _launch_app() {
         iphoneos)
             [[ -z "${DEVICE_UDID:-}" ]] && { echo "✗ Device UDID unknown."; return 1; }
             _install_app || return 1
+            # IOS_LAUNCH_ARGS reaches the phone too, and a running app is
+            # started again so the arguments take effect.
+            local extra=() args=()
+            read -r -a extra <<< "${IOS_LAUNCH_ARGS:-}"
+            args=("$@" ${extra[@]+"${extra[@]}"})
             local launch_status
             set +e
-            if [[ $# -gt 0 ]]; then
-                out=$(xcrun devicectl device process launch --device "$DEVICE_UDID" "$BUNDLE_ID" -- "$@" 2>&1)
+            if [[ ${#args[@]} -gt 0 ]]; then
+                out=$(xcrun devicectl device process launch --terminate-existing --device "$DEVICE_UDID" "$BUNDLE_ID" -- "${args[@]}" 2>&1)
             else
                 out=$(xcrun devicectl device process launch --device "$DEVICE_UDID" "$BUNDLE_ID" 2>&1)
             fi

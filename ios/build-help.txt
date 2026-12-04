@@ -18,7 +18,7 @@ Options:
   --server                  Runs the command on the build server the owner
                             starts with ./build.sh builder start, when the
                             build server allows it.
-  IOS_LAUNCH_ARGS="<args>"  Extra launch arguments for every simulator launch.
+  IOS_LAUNCH_ARGS="<args>"  Extra launch arguments for every launch, on a simulator or a phone.
 
 -- Build and run
 == setup [--force] [--renew-profiles]
