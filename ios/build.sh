@@ -2590,6 +2590,10 @@ do_doctor() {
         if [[ -f "$PROJECT_ROOT/Gemfile.lock" ]]; then
             if (cd "$PROJECT_ROOT" && "$bundle_cmd" check &>/dev/null); then
                 echo "  ✓ fastlane: installed"
+            # A Ruby update leaves the gems' compiled parts behind: install
+            # them again once, as setup does.
+            elif echo "  → fastlane: gems missing, installing" && (cd "$PROJECT_ROOT" && "$bundle_cmd" install --quiet) && (cd "$PROJECT_ROOT" && "$bundle_cmd" check &>/dev/null); then
+                echo "  ✓ fastlane: installed again"
             else
                 echo "  ✗ fastlane: gems missing (run: bundle install)"
                 failed=1
