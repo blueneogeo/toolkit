@@ -80,6 +80,16 @@ _bootstrap_env_local() {
         exit 1
     fi
 
+    # A git worktree shares the main checkout's .env.local, whose secrets
+    # are keychain() refs: a fresh one would ask for every secret again.
+    local main_env
+    main_env="$(_main_checkout_env_local)"
+    if [[ -n "$main_env" ]]; then
+        ln -s "$main_env" "$env_local"
+        echo "✓ .env.local linked to the main checkout's ($main_env)"
+        return 0
+    fi
+
     echo "→ bootstrapping .env.local from .env.schema..."
 
     while IFS='|' read -r var desc; do
@@ -89,6 +99,20 @@ _bootstrap_env_local() {
     done < <(_get_sensitive_vars)
 
     echo "✓ .env.local created — varlock will prompt for secrets on first run"
+}
+
+# The main checkout's .env.local at the same place, when PROJECT_ROOT is in
+# a git worktree and that file exists; empty otherwise.
+_main_checkout_env_local() {
+    local top common main rel candidate
+    top="$(git -C "$PROJECT_ROOT" rev-parse --show-toplevel 2>/dev/null)" || return 0
+    common="$(git -C "$PROJECT_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+    main="$(dirname "$common")"
+    [[ "$main" == "$top" ]] && return 0
+    rel="${PROJECT_ROOT#"$top"}"
+    candidate="$main$rel/.env.local"
+    [[ -f "$candidate" ]] && echo "$candidate"
+    return 0
 }
 
 _get_sensitive_vars() {
