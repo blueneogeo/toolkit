@@ -1728,10 +1728,17 @@ _allow_filter() {
     grep -vE "// lint:allow ${1} [^[:space:]].*" || true
 }
 
+# The gates feed their loops with here-strings (done <<< "$(cmd)"), never
+# process substitution (done < <(cmd)). macOS /bin/bash 3.2 keeps every
+# process-substitution descriptor open until the lint finishes, and past 256
+# of them it writes beyond its own table: the next fork dies with
+# "Trace/BPT trap: 5". Each loop skips the one empty line an empty here-string
+# gives.
 do_override_syntax_check() {
     local found=0
     local line rest rule reason known="$KNOWN_OVERRIDE_RULES ${TOOLKIT_OVERRIDE_RULES:-}"
     while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
         rest="${line#*// lint:allow }"
         rule="${rest%% *}"
         if [[ " $known " != *" $rule "* ]]; then
@@ -1745,7 +1752,7 @@ do_override_syntax_check() {
             echo "  ✗ override missing reason: ${line#$PROJECT_ROOT/}"
             found=1
         fi
-    done < <(grep -rn '// lint:allow' "${CODE_DIRS[@]}" --include="*.swift" 2>/dev/null || true)
+    done <<< "$(grep -rn '// lint:allow' "${CODE_DIRS[@]}" --include="*.swift" 2>/dev/null || true)"
     if [[ $found -eq 1 ]]; then
         echo ""
         echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -2071,12 +2078,14 @@ do_mark_spacing_check() {
     local violations=""
 
     while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
         violations+="  opened brace stuck to MARK: ${line#$PROJECT_ROOT/}"$'\n'
-    done < <(grep -rn -A1 '{' "$src" --include="*.swift" 2>/dev/null | grep '// MARK:' || true)
+    done <<< "$(grep -rn -A1 '{' "$src" --include="*.swift" 2>/dev/null | grep '// MARK:' || true)"
 
     while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
         violations+="  closed brace stuck to MARK: ${line#$PROJECT_ROOT/}"$'\n'
-    done < <(grep -rn -B1 '// MARK:' "$src" --include="*.swift" 2>/dev/null | grep '}$' || true)
+    done <<< "$(grep -rn -B1 '// MARK:' "$src" --include="*.swift" 2>/dev/null | grep '}$' || true)"
 
     if [[ -n "$violations" ]]; then
         echo ""
@@ -2096,11 +2105,13 @@ do_section_marker_check() {
     local violations=""
 
     while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
         local markers
         markers=$(grep -n '// MARK:' "$file" 2>/dev/null || true)
         local last_section=""
 
         while IFS= read -r marker_line; do
+            [[ -n "$marker_line" ]] || continue
             local marker
             marker=$(echo "$marker_line" | sed 's/.*MARK: \?-* *//')
             case "$marker" in
@@ -2114,25 +2125,28 @@ do_section_marker_check() {
                 violations+="  out of order: ${file#$PROJECT_ROOT/}: $marker after $(grep "MARK:.*$last_section" <<< "$markers" | head -1 | sed 's/:.*//')"$'\n'
             fi
             local last_section=$order
-        done < <(echo "$markers")
+        done <<< "$markers"
 
         while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
             violations+="  dash not allowed: ${file#$PROJECT_ROOT/}:$line"$'\n'
-        done < <(grep -n '// MARK: -' "$file" 2>/dev/null || true)
+        done <<< "$(grep -n '// MARK: -' "$file" 2>/dev/null || true)"
 
         local in_handlers=false
         while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
             [[ "$line" =~ "// MARK: Handlers" ]] && { in_handlers=true; continue; }
             [[ "$line" =~ "// MARK:" ]] && { in_handlers=false; continue; }
             $in_handlers && [[ "$line" =~ "private func" ]] && {
                 violations+="  private func in Handlers section: ${file#$PROJECT_ROOT/}: $line"$'\n'
             }
-        done < <(grep -n '' "$file" 2>/dev/null)
-    done < <(find "$src" -name "${STATE_BASENAME}*.swift" -type f 2>/dev/null)
+        done <<< "$(grep -n '' "$file" 2>/dev/null)"
+    done <<< "$(find "$src" -name "${STATE_BASENAME}*.swift" -type f 2>/dev/null)"
 
     while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
         violations+="  dash not allowed: ${line#$PROJECT_ROOT/}"$'\n'
-    done < <(grep -rn '// MARK: -' "${CODE_DIRS[@]}" --include="*.swift" 2>/dev/null || true)
+    done <<< "$(grep -rn '// MARK: -' "${CODE_DIRS[@]}" --include="*.swift" 2>/dev/null || true)"
 
     if [[ -n "$violations" ]]; then
         echo ""
@@ -2154,6 +2168,7 @@ do_handler_suffix_check() {
     local violations=""
 
     while IFS= read -r handler_name; do
+        [[ -n "$handler_name" ]] || continue
         local matched=false
         for suffix in $approved; do
             [[ "$handler_name" =~ $suffix$ ]] && { matched=true; break; }
@@ -2163,7 +2178,7 @@ do_handler_suffix_check() {
             location=$(grep -rn "func $handler_name" "$src" --include="*.swift" 2>/dev/null | head -1)
             violations+="  invalid suffix: ${location#$PROJECT_ROOT/}"$'\n'
         fi
-    done < <(grep -roh 'func on[A-Z][a-zA-Z]*' "$src" --include="*.swift" 2>/dev/null | sed 's/func //' | sort -u)
+    done <<< "$(grep -roh 'func on[A-Z][a-zA-Z]*' "$src" --include="*.swift" 2>/dev/null | sed 's/func //' | sort -u)"
 
     if [[ -n "$violations" ]]; then
         echo ""
@@ -2202,16 +2217,18 @@ do_observable_class_check() {
     local violations=""
     local file
     while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
         local lineno
         while IFS= read -r lineno; do
+            [[ -n "$lineno" ]] || continue
             local prev next
             prev=$(sed -n "$((lineno - 1))p" "$file" 2>/dev/null || true)
             next=$(sed -n "$((lineno + 1))p" "$file" 2>/dev/null || true)
             if [[ "$prev" != *"@MainActor"* || "$next" != *"final class"* ]]; then
                 violations+="  ${file#$PROJECT_ROOT/}:$lineno @Observable must have @MainActor on the line above and final class on the line below"$'\n'
             fi
-        done < <(grep -n '@Observable' "$file" 2>/dev/null | cut -d: -f1)
-    done < <(grep -rln '@Observable' "$src" --include="*.swift" 2>/dev/null)
+        done <<< "$(grep -n '@Observable' "$file" 2>/dev/null | cut -d: -f1)"
+    done <<< "$(grep -rln '@Observable' "$src" --include="*.swift" 2>/dev/null)"
     if [[ -n "$violations" ]]; then
         echo ""
         echo "  ✗ @Observable state classes must be @MainActor final classes"
@@ -2253,10 +2270,11 @@ do_reset_presence_check() {
     local violations=""
     local file
     while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
         if grep -q '@Observable' "$file" 2>/dev/null && ! grep -q 'func reset' "$file" 2>/dev/null; then
             violations+="  ${file#$PROJECT_ROOT/}: @Observable state class missing func reset()"$'\n'
         fi
-    done < <(find "$src" -name "*.swift" ! -name "${STATE_BASENAME}.swift" -type f 2>/dev/null)
+    done <<< "$(find "$src" -name "*.swift" ! -name "${STATE_BASENAME}.swift" -type f 2>/dev/null)"
     if [[ -n "$violations" ]]; then
         echo ""
         echo "  ✗ Domain state classes must define reset()"
@@ -2274,7 +2292,9 @@ do_mark_allowlist_check() {
     local violations=""
     local file
     while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
         while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
             local lineno marker
             lineno="${line%%:*}"
             marker=$(sed 's/.*MARK: *//' <<< "$line")
@@ -2282,8 +2302,8 @@ do_mark_allowlist_check() {
                 Queries|Handlers|Actions|Helpers) continue ;;
                 *) violations+="  ${file#$PROJECT_ROOT/}:$lineno '// MARK: $marker' — only Queries/Handlers/Actions/Helpers are allowed here (class bodies use blank-line grouping)"$'\n' ;;
             esac
-        done < <(grep -n '// MARK:' "$file" 2>/dev/null)
-    done < <(find "$src" -name "${STATE_BASENAME}+*.swift" -type f 2>/dev/null)
+        done <<< "$(grep -n '// MARK:' "$file" 2>/dev/null)"
+    done <<< "$(find "$src" -name "${STATE_BASENAME}+*.swift" -type f 2>/dev/null)"
     if [[ -n "$violations" ]]; then
         echo ""
         echo "  ✗ Unrecognized section markers"
