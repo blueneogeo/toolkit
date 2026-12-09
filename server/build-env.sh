@@ -158,12 +158,30 @@ _load_env() {
 
     _bootstrap_env_local
 
+    # Claude Code (CLAUDECODE=1) and its agents run without the secrets kept
+    # in the keychain: reading them asks for Touch ID once per session, which
+    # nobody answers at night and which blocks an agent. They get the local
+    # values and the schema's defaults; a keychain() or varlock() secret is
+    # left unset. TOOLKIT_KEYCHAIN=1 reads them anyway.
+    local env_path="$PROJECT_ROOT/"
+    local plain_dir=""
+    if [[ "${CLAUDECODE:-}" == "1" && "${TOOLKIT_KEYCHAIN:-}" != "1" ]]; then
+        plain_dir="$(mktemp -d)"
+        cp "$PROJECT_ROOT/.env.schema" "$plain_dir/.env.schema"
+        if [[ -f "$PROJECT_ROOT/.env.local" ]]; then
+            grep -vE '^[[:space:]]*[A-Z0-9_]+[[:space:]]*=.*(keychain|varlock)\(' "$PROJECT_ROOT/.env.local" > "$plain_dir/.env.local" || true
+        fi
+        env_path="$plain_dir/"
+    fi
+
     local varlock_output
-    varlock_output="$(varlock load --path "$PROJECT_ROOT/" --format shell 2>&1)" || {
+    varlock_output="$(varlock load --path "$env_path" --format shell 2>&1)" || {
+        [[ -n "$plain_dir" ]] && rm -rf "$plain_dir"
         echo "✗ Varlock validation failed:"
         echo "$varlock_output"
         exit 1
     }
+    [[ -n "$plain_dir" ]] && rm -rf "$plain_dir"
 
     set -a
     eval "$varlock_output"
