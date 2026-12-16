@@ -4,10 +4,13 @@
 The board is a GitHub project (v2) named in the repo's .board file:
     owner = <user or org>
     project = <number>
-Only that one board is ever read or changed. Cards are draft items; a card is
-named by its step code at the end of its title ("(P3)") or at its start
-("P3:"), by its item id, or by part of its title. A name that matches more than
-one card lists them and changes nothing.
+    repo = <owner>/<name>   (optional: cards are issues of this repository)
+Only that one board, and the issues on it, are ever read or changed. Without
+`repo` a card is a draft item, with one text and no log. With it every new card
+is an issue: a number, a text, and notes with their date. A card is named by
+its issue number ("#12"), by its step code at the end of its title ("(P3)") or
+at its start ("P3:"), by its item id, or by part of its title. A name that
+matches more than one card lists them and changes nothing.
 
 The board is read into a local copy (one GraphQL call per 100 cards) and every
 command reads that copy. A change costs one call, without reading the board
@@ -28,8 +31,10 @@ import time
 HELP = """Usage: ./build.sh board [command] [arguments]
 
   (none) | list [column]   The cards by column, highest priority first.
-  show <card>              One card in full.
-  find <text>              Cards whose title or text holds <text>.
+  show <card>              One card in full, with its notes, read from GitHub.
+  find <text>              Cards whose title, text or notes hold <text>.
+  note <card> <text>       Adds a note with today's date: a decision and why, a
+                           measurement, an open question. Issues only.
   add "<title>" --part <part> [--status <column>] [--priority <P>] [--body <text>]
                            A new card; the column defaults to Backlog.
   move <card> <column>     Moves a card: Backlog, Queued, Running,
@@ -38,7 +43,10 @@ HELP = """Usage: ./build.sh board [command] [arguments]
   edit <card> [--title <text>] [--body <text>] [--append <text>] [--part <part>]
                            Changes a card. --body replaces the text; --append
                            adds a paragraph after it.
+  close <card> [<text>]    The work is done: a last note, Done, the issue closed.
   remove <card>            Archives a card (GitHub keeps it; it can come back).
+                           Its issue is closed as not planned, unless closed.
+  issues                   Makes an issue of every draft card, on the same card.
   columns | parts | priorities
                            The board's columns, parts or priorities.
   pull                     Reads the board from GitHub again.
@@ -48,7 +56,8 @@ HELP = """Usage: ./build.sh board [command] [arguments]
 The copy is read again by itself when it is older than 15 minutes, and by
 `pull`. A change to a card's text checks GitHub's copy of that card first and
 stops when someone changed it there since the last pull.
-A card is its step code (P3), its item id or part of its title.
+A card is its issue number (#12), its step code (P3), its item id or part of
+its title. A commit that names #12 shows up in that issue.
 The board is the one in .board at the repo's root; nothing else is touched.
 """
 
@@ -74,10 +83,12 @@ def config():
             cfg[k.strip()] = v.strip()
     if "owner" not in cfg or "project" not in cfg:
         fail(".board needs owner and project")
-    return cfg["owner"], cfg["project"]
+    if "repo" in cfg and cfg["repo"].count("/") != 1:
+        fail(".board: repo is <owner>/<name>")
+    return cfg["owner"], cfg["project"], cfg.get("repo", "")
 
 
-OWNER, NUMBER = config()
+OWNER, NUMBER, REPO = config()
 CACHE_DIR = os.path.expanduser("~/Library/Caches/map-build")
 CACHE = os.path.join(CACHE_DIR, "board-" + OWNER + "-" + NUMBER + ".json")
 
@@ -122,7 +133,8 @@ query($owner: String!, $number: Int!, $after: String) {
             content {
               __typename
               ... on DraftIssue { id title body updatedAt }
-              ... on Issue { id title body updatedAt }
+              ... on Issue { id number state title body updatedAt repository { nameWithOwner }
+                             comments(last: 50) { totalCount nodes { body createdAt } } }
               ... on PullRequest { id title body updatedAt }
             }
             fieldValues(first: 20) {
@@ -150,6 +162,10 @@ def card_of(node):
         "content": {"type": c.get("__typename", ""), "id": c.get("id", ""), "body": c.get("body", "")},
         "updated": c.get("updatedAt", ""),
     }
+    if c.get("__typename") == "Issue":
+        card["number"] = c["number"]
+        card["content"].update(state=c["state"], repo=c["repository"]["nameWithOwner"],
+                               notes=[[n["createdAt"], n["body"]] for n in c["comments"]["nodes"]])
     for v in node["fieldValues"]["nodes"]:
         if v and v.get("field"):
             card[v["field"]["name"].lower()] = v["name"]
@@ -220,7 +236,7 @@ class Board:
         fail(field + " has no '" + name + "'; it has: " + ", ".join(o["name"] for o in f["options"]))
 
     def find(self, name):
-        exact = [i for i in self.cards if i["id"] == name]
+        exact = [i for i in self.cards if i["id"] == name or (i.get("number") and name.lstrip("#") == str(i["number"]))]
         if exact:
             return exact[0]
         code = [i for i in self.cards if re.search(r"\(" + re.escape(name) + r"\)\s*$", i["title"]) or i["title"].startswith(name + ":")]
@@ -258,6 +274,10 @@ def apply_local(b, op):
             card["content"]["body"] = op["body"]
     elif op["kind"] == "archive":
         b.cards.remove(card)
+    elif op["kind"] == "note":
+        card["content"].setdefault("notes", []).append([time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), op["body"]])
+    elif op["kind"] == "close":
+        card["content"]["state"] = "CLOSED"
 
 
 def later():
@@ -276,6 +296,35 @@ def change(b, op):
 
 def quote(s):
     return json.dumps(s)
+
+
+CONVERT_BATCH = 10  # GitHub limits how fast issues are made
+
+
+def to_issues(items):
+    """Makes an issue of each draft item, by item id. The card keeps its id and fields."""
+    made = {}
+    if not items:
+        return made
+    owner, name = REPO.split("/")
+    d = graphql("query($o: String!, $n: String!) { repository(owner: $o, name: $n) { id } }", {"o": owner, "n": name})
+    repo = d["repository"]["id"]
+    for k in range(0, len(items), CONVERT_BATCH):
+        body = "\n".join(
+            "i%d: convertProjectV2DraftIssueItemToIssue(input: {itemId: %s, repositoryId: %s}) { item { id content { ... on Issue { id number } } } }"
+            % (n, quote(item), quote(repo)) for n, item in enumerate(items[k:k + CONVERT_BATCH]))
+        d = graphql("mutation {\n" + body + "\n}")
+        for n, item in enumerate(items[k:k + CONVERT_BATCH]):
+            got = d["i%d" % n]["item"]
+            made[item] = (got["id"], got["content"]["id"], got["content"]["number"])
+    return made
+
+
+def note_issue(card, made):
+    """A card in the copy that became an issue."""
+    item, issue, number = made
+    card["id"], card["number"] = item, number
+    card["content"].update(type="Issue", id=issue, state="OPEN", repo=REPO, notes=card["content"].get("notes", []))
 
 
 def send(b):
@@ -301,6 +350,11 @@ def send(b):
                     card["id"], card["content"]["id"] = item["id"], item["content"]["id"]
             for field_id, option_id, _ in op["fields"].values():
                 rest.insert(0, {"kind": "field", "item": item["id"], "field": field_id, "option": option_id})
+    if REPO:
+        made = to_issues(list(ids.values()))
+        for card in b.cards:
+            if card["id"] in made:
+                note_issue(card, made[card["id"]])
     lines = []
     for n, op in enumerate(rest):
         item = ids.get(op.get("item"), op.get("item"))
@@ -314,7 +368,17 @@ def send(b):
                 parts.append("title: " + quote(op["title"]))
             if "body" in op:
                 parts.append("body: " + quote(op["body"]))
-            lines.append("m%d: updateProjectV2DraftIssue(input: {%s}) { draftIssue { id } }" % (n, ", ".join(parts)))
+            if next((c["content"]["type"] for c in b.cards if c["content"].get("id") == draft), "DraftIssue") == "Issue":
+                parts[0] = "id: " + quote(draft)
+                lines.append("m%d: updateIssue(input: {%s}) { issue { id } }" % (n, ", ".join(parts)))
+            else:
+                lines.append("m%d: updateProjectV2DraftIssue(input: {%s}) { draftIssue { id } }" % (n, ", ".join(parts)))
+        elif op["kind"] in ("note", "close"):
+            issue = op["issue"] or next((c["content"]["id"] for c in b.cards if c["id"] == item), "")
+            if op["kind"] == "note":
+                lines.append("m%d: addComment(input: {subjectId: %s, body: %s}) { commentEdge { node { id } } }" % (n, quote(issue), quote(op["body"])))
+            else:
+                lines.append("m%d: closeIssue(input: {issueId: %s, stateReason: %s}) { issue { id } }" % (n, quote(issue), op["reason"]))
         elif op["kind"] == "archive":
             lines.append("m%d: archiveProjectV2Item(input: {projectId: %s, itemId: %s}) { item { id } }" % (n, quote(pid), quote(item)))
     for k in range(0, len(lines), BATCH):
@@ -327,12 +391,21 @@ def changed_on_github(card):
     """Whether GitHub's copy of a card's text differs from ours: someone edited it since the pull."""
     if card["id"].startswith("new-") or not card["content"].get("id"):
         return False
-    d = graphql("query($id: ID!) { node(id: $id) { ... on DraftIssue { title body } } }", {"id": card["content"]["id"]})
+    d = graphql("query($id: ID!) { node(id: $id) { ... on DraftIssue { title body } ... on Issue { title body } } }", {"id": card["content"]["id"]})
     n = d.get("node") or {}
     return n.get("body", card["content"]["body"]) != card["content"]["body"] or n.get("title", card["title"]) != card["title"]
 
 
 # --- commands -----------------------------------------------------------------
+
+def number_of(i):
+    return "#" + str(i["number"]) + "  " if i.get("number") else ""
+
+
+def own_issue(i):
+    """Whether the card is an issue this command may change: one of .board's repository."""
+    return i["content"].get("type") == "Issue" and bool(REPO) and i["content"].get("repo", "").lower() == REPO.lower()
+
 
 def column_of(i):
     return i.get("status") or "(none)"
@@ -353,7 +426,7 @@ def cmd_list(args):
             for i in cards:
                 part = i.get("part") or ""
                 rank = (i.get("priority") or "--").split(" ")[0] + "  " if ranks else ""
-                print("  " + rank + i["title"] + ("  [" + part + "]" if part else ""))
+                print("  " + rank + number_of(i) + i["title"] + ("  [" + part + "]" if part else ""))
         if b.data["pending"]:
             print("(" + str(len(b.data["pending"])) + " changes not sent: ./build.sh board push)")
 
@@ -363,10 +436,32 @@ def cmd_show(args):
         fail("show <card>")
     with Board() as b:
         i = b.find(" ".join(args))
-        print(i["title"])
+        notes = i["content"].get("notes", [])
+        if i["content"].get("type") == "Issue":
+            notes = read_issue(i)
+            b.save()
+        print(number_of(i) + i["title"])
         print("column: " + column_of(i) + "   part: " + (i.get("part") or "") + "   priority: " + (i.get("priority") or "--") + "   id: " + i["id"])
         print()
         print(i["content"].get("body", ""))
+        for at, text in notes:
+            print("\n--- " + at[:10] + "\n" + text)
+
+
+def read_issue(i):
+    """The issue's text and all its notes as they are on GitHub now; the copy gets them too."""
+    notes, after = [], None
+    while True:
+        n = graphql("query($id: ID!, $after: String) { node(id: $id) { ... on Issue { title body state "
+                    "comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { body createdAt } } } } }",
+                    {"id": i["content"]["id"], **({"after": after} if after else {})})["node"]
+        notes += [[c["createdAt"], c["body"]] for c in n["comments"]["nodes"]]
+        if not n["comments"]["pageInfo"]["hasNextPage"]:
+            break
+        after = n["comments"]["pageInfo"]["endCursor"]
+    i["title"] = n["title"]
+    i["content"].update(body=n["body"], state=n["state"], notes=notes)
+    return notes
 
 
 def cmd_find(args):
@@ -375,8 +470,9 @@ def cmd_find(args):
     q = " ".join(args).lower()
     with Board() as b:
         for i in b.cards:
-            if q in i["title"].lower() or q in i["content"].get("body", "").lower():
-                print(column_of(i).ljust(18) + i["title"])
+            texts = [i["title"], i["content"].get("body", "")] + [n[1] for n in i["content"].get("notes", [])]
+            if any(q in t.lower() for t in texts):
+                print(column_of(i).ljust(18) + number_of(i) + i["title"])
 
 
 def flags(args, names):
@@ -437,8 +533,8 @@ def cmd_edit(args):
     with Board() as b:
         i = b.find(" ".join(rest))
         if {"title", "body", "append"} & f.keys():
-            if i["content"].get("type") != "DraftIssue":
-                fail("only draft cards can change their text here; '" + i["title"] + "' is an issue or pull request")
+            if i["content"].get("type") != "DraftIssue" and not own_issue(i):
+                fail("'" + i["title"] + "' is a pull request, or an issue outside .board's repo: its text stays")
             if not later() and changed_on_github(i):
                 b.refresh()
                 b.save()
@@ -462,8 +558,55 @@ def cmd_remove(args):
         fail("remove <card>")
     with Board() as b:
         i = b.find(" ".join(args))
+        if own_issue(i) and i["content"].get("state") == "OPEN":
+            change(b, {"kind": "close", "item": i["id"], "issue": i["content"]["id"], "reason": "NOT_PLANNED"})
         change(b, {"kind": "archive", "item": i["id"]})
         print("archived: " + i["title"])
+
+
+def noteworthy(b, name):
+    i = b.find(name)
+    if not own_issue(i) and not (REPO and i["id"].startswith("new-")):
+        fail("'" + i["title"] + "' is no issue of .board's repo (./build.sh board issues makes issues of the drafts)")
+    return i
+
+
+def cmd_note(args):
+    if len(args) < 2 or not args[1].strip():
+        fail("note <card> <text>")
+    with Board() as b:
+        i = noteworthy(b, args[0])
+        change(b, {"kind": "note", "item": i["id"], "issue": i["content"]["id"], "body": " ".join(args[1:])})
+        print("noted on " + number_of(i) + i["title"])
+
+
+def cmd_close(args):
+    if not args:
+        fail("close <card> [<text>]")
+    with Board() as b:
+        i = noteworthy(b, args[0])
+        if len(args) > 1:
+            change(b, {"kind": "note", "item": i["id"], "issue": i["content"]["id"], "body": " ".join(args[1:])})
+        field_id, option_id, value = b.option("Status", "Done")
+        change(b, {"kind": "field", "item": i["id"], "name": "Status", "field": field_id, "option": option_id, "value": value})
+        change(b, {"kind": "close", "item": i["id"], "issue": i["content"]["id"], "reason": "COMPLETED"})
+        print("closed: " + number_of(i) + i["title"])
+
+
+def cmd_issues(args):
+    if not REPO:
+        fail(".board names no repo (repo = <owner>/<name>)")
+    with Board() as b:
+        if b.data["pending"]:
+            fail("changes not sent yet: ./build.sh board push first")
+        b.refresh()
+        drafts = [c for c in b.cards if c["content"]["type"] == "DraftIssue"]
+        made = to_issues([c["id"] for c in drafts])
+        for c in drafts:
+            note_issue(c, made[c["id"]])
+            print(number_of(c) + c["title"])
+        b.save()
+        print("made " + str(len(drafts)) + " issues")
 
 
 def cmd_options(field):
@@ -501,7 +644,7 @@ def main(argv):
     cmd, args = (argv[0], argv[1:]) if argv else ("list", [])
     table = {
         "list": cmd_list, "show": cmd_show, "find": cmd_find, "add": cmd_add,
-        "move": cmd_move, "priority": cmd_priority, "edit": cmd_edit, "remove": cmd_remove,
+        "note": cmd_note, "close": cmd_close, "issues": cmd_issues, "move": cmd_move, "priority": cmd_priority, "edit": cmd_edit, "remove": cmd_remove,
         "pull": cmd_pull, "push": cmd_push, "pending": cmd_pending,
         "columns": lambda a: cmd_options("Status"), "parts": lambda a: cmd_options("Part"),
         "priorities": lambda a: cmd_options("Priority"),
