@@ -20,6 +20,7 @@ every checkout of the repo on this Mac (~/Library/Caches/map-build/), behind a
 file lock, so agents in other worktrees see the same board.
 """
 
+import calendar
 import fcntl
 import json
 import os
@@ -445,7 +446,12 @@ def cmd_show(args):
         print()
         print(i["content"].get("body", ""))
         for at, text in notes:
-            print("\n--- " + at[:10] + "\n" + text)
+            print("\n--- " + local_day(at) + "\n" + text)
+
+
+def local_day(at):
+    """The day of a GitHub time (UTC) on this Mac's clock."""
+    return time.strftime("%Y-%m-%d", time.localtime(calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))))
 
 
 def read_issue(i):

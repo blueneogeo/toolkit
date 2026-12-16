@@ -6,6 +6,7 @@ import io
 import os
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -90,7 +91,10 @@ class BoardTest(unittest.TestCase):
         self.assertIn('addComment(input: {subjectId: "SI2", body: "Owner: shadows on the land first"})', self.gh.sent[-1])
         self.assertIn("Clouds", self.run_board("find", "on the land first"))
 
-    def test_show_prints_the_notes_with_their_date(self):
+    def test_show_prints_the_notes_with_the_date_here(self):
+        os.environ["TZ"] = "Europe/Amsterdam"
+        time.tzset()
+        self.gh.items[1]["content"]["comments"]["nodes"][0]["createdAt"] = "2026-01-01T23:30:00Z"
         out = self.run_board("show", "7")
         self.assertIn("--- 2026-01-02\nshadows first", out)
 
