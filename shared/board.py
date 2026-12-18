@@ -44,6 +44,11 @@ HELP = """Usage: ./build.sh board [command] [arguments]
   edit <card> [--title <text>] [--body <text>] [--append <text>] [--part <part>]
                            Changes a card. --body replaces the text; --append
                            adds a paragraph after it.
+  picture <card> <file>... [--note <text>]
+                           Puts pictures on a card's issue: each is stored on
+                           the repo's branch card-pictures and shown in one
+                           comment, with <text> above them. Never a picture
+                           someone else owns.
   close <card> [<text>]    The work is done: a last note, Done, the issue closed.
   remove <card>            Archives a card (GitHub keeps it; it can come back).
                            Its issue is closed as not planned, unless closed.
@@ -586,6 +591,81 @@ def cmd_note(args):
         print("noted on " + number_of(i) + i["title"])
 
 
+PICTURES = "card-pictures"
+
+
+def rest(method, path, fields=None):
+    args = ["gh", "api", "-X", method, "repos/" + REPO + path]
+    if fields is not None:
+        args += ["--input", "-"]
+    r = subprocess.run(args, input=json.dumps(fields) if fields is not None else None, capture_output=True, text=True)
+    return r.returncode, (json.loads(r.stdout) if r.stdout.strip().startswith(("{", "[")) else {}), r.stderr.strip()
+
+
+def pictures_branch():
+    """The branch that holds the cards' pictures, made with no history of its own the first time."""
+    code, _, _ = rest("GET", "/git/ref/heads/" + PICTURES)
+    if code == 0:
+        return
+    code, tree, err = rest("POST", "/git/trees", {"tree": [{"path": "README.md", "mode": "100644", "type": "blob",
+                                                         "content": "Pictures shown on the board's cards (./build.sh board picture).\n"}]})
+    if code != 0:
+        fail("could not make the pictures' tree: " + err)
+    code, commit, err = rest("POST", "/git/commits", {"message": "Pictures for the board's cards", "tree": tree["sha"], "parents": []})
+    if code != 0:
+        fail("could not make the pictures' first commit: " + err)
+    code, _, err = rest("POST", "/git/refs", {"ref": "refs/heads/" + PICTURES, "sha": commit["sha"]})
+    if code != 0:
+        fail("could not make the branch " + PICTURES + ": " + err)
+
+
+def cmd_picture(args):
+    note, files = "", []
+    i = 0
+    while i < len(args):
+        if args[i] == "--note" and i + 1 < len(args):
+            note = args[i + 1]
+            i += 2
+            continue
+        files.append(args[i])
+        i += 1
+    if len(files) < 2:
+        fail("picture <card> <file>... [--note <text>]")
+    card, files = files[0], files[1:]
+    if not REPO:
+        fail("pictures need repo in .board")
+    for f in files:
+        if not os.path.isfile(f):
+            fail("no file " + f)
+    with Board() as b:
+        i = noteworthy(b, card)
+    pictures_branch()
+    number = number_of(i).strip().lstrip("#").strip() or "card"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    shown = []
+    for n, f in enumerate(files):
+        name = os.path.splitext(os.path.basename(f))[0]
+        small = os.path.join(CACHE_DIR, "picture-" + stamp + "-" + str(n) + ".jpg")
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        r = subprocess.run(["sips", "-Z", "1600", "-s", "format", "jpeg", "-s", "formatOptions", "85", f, "--out", small],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            fail("could not shrink " + f + ": " + r.stderr.strip())
+        import base64
+        data = base64.b64encode(open(small, "rb").read()).decode()
+        os.remove(small)
+        path = number + "/" + stamp + "-" + str(n) + "-" + re.sub(r"[^A-Za-z0-9_-]+", "-", name) + ".jpg"
+        code, _, err = rest("PUT", "/contents/" + path, {"message": "#" + number + ": " + name, "content": data, "branch": PICTURES})
+        if code != 0:
+            fail("could not store " + f + ": " + err)
+        shown.append("![" + name + "](https://github.com/" + REPO + "/blob/" + PICTURES + "/" + path + "?raw=true)")
+    body = ((note + "\n\n") if note else "") + "\n\n".join(shown)
+    with Board() as b:
+        i = noteworthy(b, card)
+        change(b, {"kind": "note", "item": i["id"], "issue": i["content"]["id"], "body": body})
+        print("pictures on " + number_of(i) + i["title"] + " (" + str(len(files)) + ")")
+
+
 def cmd_close(args):
     if not args:
         fail("close <card> [<text>]")
@@ -650,7 +730,7 @@ def main(argv):
     cmd, args = (argv[0], argv[1:]) if argv else ("list", [])
     table = {
         "list": cmd_list, "show": cmd_show, "find": cmd_find, "add": cmd_add,
-        "note": cmd_note, "close": cmd_close, "issues": cmd_issues, "move": cmd_move, "priority": cmd_priority, "edit": cmd_edit, "remove": cmd_remove,
+        "note": cmd_note, "picture": cmd_picture, "close": cmd_close, "issues": cmd_issues, "move": cmd_move, "priority": cmd_priority, "edit": cmd_edit, "remove": cmd_remove,
         "pull": cmd_pull, "push": cmd_push, "pending": cmd_pending,
         "columns": lambda a: cmd_options("Status"), "parts": lambda a: cmd_options("Part"),
         "priorities": lambda a: cmd_options("Priority"),
